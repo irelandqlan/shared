@@ -1,6 +1,6 @@
 # shared
 
-Shared `just` recipes, reusable GitHub Actions workflows, verification checks, and minimal starter templates.
+Shared `just` recipes, reusable GitHub Actions workflows, verification checks, and minimal starter templates. See [AGENTS.md](AGENTS.md) for conventions and migration steps.
 
 ## Adding to an app
 

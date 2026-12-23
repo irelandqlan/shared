@@ -1,5 +1,5 @@
 # Rust + GTK4/Libadwaita Flatpak justfile
-# Uses shared recipes from shared/.
+# Uses shared recipes from shared/. Conventions: shared/AGENTS.md
 
 mod flatpak 'shared/just/flatpak.just'
 mod release 'shared/just/release.just'

@@ -1,5 +1,5 @@
 # Rust CLI/library justfile
-# Uses shared recipes from shared/.
+# Uses shared recipes from shared/. Conventions: shared/AGENTS.md
 
 mod release 'shared/just/release.just'
 mod verify 'shared/just/verify.just'
