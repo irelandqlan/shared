@@ -218,10 +218,14 @@ def main():
                         fail(f"<launchable> ({launchable_id}) does not match <id> ({expected_desktop})")
                     else:
                         ok(f"Launchable matches <id> ({launchable_id})")
-                    desktop_hits = [
-                        p for p in glob.glob(f"**/{launchable_id}", recursive=True)
-                        if not p.startswith(("build-dir/", "target/", "build/", "repo/"))
-                    ]
+                    desktop_hits = []
+                    skip_dirs = {"build-dir", "target", "build", "repo", ".git", ".flatpak-builder", "shared"}
+                    for dirpath, dirnames, filenames in os.walk("."):
+                        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                        if launchable_id in filenames:
+                            rel_p = os.path.relpath(os.path.join(dirpath, launchable_id), ".")
+                            desktop_hits.append(rel_p)
+                            break
                     if desktop_hits:
                         ok(f"Desktop file exists: {desktop_hits[0]}")
                     else:
