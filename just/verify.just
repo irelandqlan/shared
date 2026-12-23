@@ -2,11 +2,30 @@
 
 set working-directory := '../..'
 
-# Verify shared setup, Flatpak manifest, metainfo release notes, and CI wiring
-[default]
-check *args:
-    python3 shared/scripts/verify.py {{args}}
+[private]
+default:
+    @just --list verify
 
-# Verify everything, including GitHub Releases parity (requires gh CLI)
+# Run all checks including GitHub Releases parity
+all:
+    python3 shared/scripts/verify.py all
+
+# Check shared/ submodule, justfile wiring, and Cargo.lock parity
+shared:
+    python3 shared/scripts/verify.py shared
+
+# Check metainfo XML, release notes, dates, desktop file, and license
+metainfo:
+    python3 shared/scripts/verify.py metainfo
+
+# Check Flatpak manifest, app-id parity, sed bug, and install assets
+flatpak:
+    python3 shared/scripts/verify.py flatpak
+
+# Check GitHub Actions shared workflow callers and runtime-version parity
+ci:
+    python3 shared/scripts/verify.py ci
+
+# Check GitHub Releases parity against metainfo.xml (requires gh CLI)
 github:
-    python3 shared/scripts/verify.py --github
+    python3 shared/scripts/verify.py github

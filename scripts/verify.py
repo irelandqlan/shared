@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify repo setup, Flatpak manifest, metainfo release notes, and shared CI wiring."""
+"""Verify repo setup, Flatpak manifest, metainfo release notes, CI wiring, and GitHub Releases."""
 
 import argparse
 from datetime import date
@@ -21,6 +21,7 @@ MANIFEST_PATTERNS = (
     "io.github.*.yml",
     "io.github.*.json",
 )
+SECTIONS = ("all", "shared", "metainfo", "flatpak", "ci", "github")
 
 
 def find_one(patterns):
@@ -78,12 +79,43 @@ def read_manifest_meta(manifest_path):
     return meta
 
 
+def load_metainfo_context():
+    """Silently gather metainfo path, root, id, repo_url, and releases for cross-checks."""
+    metainfos = find_one(("flatpak/*.metainfo.xml", "data/*.metainfo.xml"))
+    ctx = {"matches": metainfos, "path": None, "root": None, "id": None, "repo_url": "", "releases": [], "parse_error": None}
+    if len(metainfos) != 1:
+        return ctx
+    ctx["path"] = metainfos[0]
+    try:
+        root = ET.parse(metainfos[0]).getroot()
+        ctx["root"] = root
+        id_el = root.find("./id")
+        ctx["id"] = id_el.text.strip() if id_el is not None and id_el.text else None
+        for url_type in ("vcs-browser", "homepage"):
+            el = root.find(f"./url[@type='{url_type}']")
+            if el is not None and el.text and "github.com/" in el.text:
+                ctx["repo_url"] = el.text.strip().rstrip("/")
+                break
+        ctx["releases"] = root.findall("./releases/release")
+    except ET.ParseError as e:
+        ctx["parse_error"] = e
+    return ctx
+
+
+def load_manifest_context():
+    manifests = find_one(MANIFEST_PATTERNS)
+    if len(manifests) != 1:
+        return {"matches": manifests, "path": None, "meta": None}
+    return {"matches": manifests, "path": manifests[0], "meta": read_manifest_meta(manifests[0])}
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Verify shared repo, metainfo, and CI setup.")
-    parser.add_argument("--github", action="store_true", help="Also compare releases against GitHub via gh CLI.")
+    parser = argparse.ArgumentParser(description="Verify shared repo, metainfo, CI, and GitHub setup.")
+    parser.add_argument("section", nargs="?", default="all", choices=SECTIONS, help="Which check group to run.")
     parser.add_argument("--strict", action="store_true", help="Treat warnings as errors (exit non-zero).")
     args = parser.parse_args()
 
+    run_all = args.section == "all"
     errors = 0
     warnings = 0
 
@@ -101,284 +133,270 @@ def main():
         print(f"  ❌ {msg}")
 
     repo_name = os.path.basename(os.getcwd())
-    print(f"Verifying {repo_name} ({os.getcwd()})")
+    print(f"Verifying {repo_name} ({args.section})")
 
     cargo = read_cargo_meta()
+    mi = load_metainfo_context()
+    mf = load_manifest_context()
 
     # 1. Shared submodule & justfile
-    print("\n[Justfile & shared submodule]")
-    if os.path.isdir("shared/just"):
-        ok("shared/ submodule is present and initialized")
-        # Offline freshness check against locally known origin/main
-        try:
-            head = subprocess.check_output(["git", "-C", "shared", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
-            ref = subprocess.check_output(["git", "-C", "shared", "rev-parse", "origin/main"], text=True, stderr=subprocess.DEVNULL).strip()
-            if head == ref:
-                ok(f"shared/ matches local origin/main ({head[:7]})")
-            else:
-                behind = subprocess.check_output(
-                    ["git", "-C", "shared", "rev-list", "--count", f"{head}..{ref}"],
+    if run_all or args.section == "shared":
+        print("\n[Justfile & shared submodule]")
+        if os.path.isdir("shared/just"):
+            ok("shared/ submodule is present and initialized")
+            try:
+                head = subprocess.check_output(["git", "-C", "shared", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+                ref = subprocess.check_output(["git", "-C", "shared", "rev-parse", "origin/main"], text=True, stderr=subprocess.DEVNULL).strip()
+                if head == ref:
+                    ok(f"shared/ matches local origin/main ({head[:7]})")
+                else:
+                    behind = subprocess.check_output(
+                        ["git", "-C", "shared", "rev-list", "--count", f"{head}..{ref}"],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                    ).strip()
+                    if behind.isdigit() and int(behind) > 0:
+                        warn(f"shared/ is {behind} commit(s) behind local origin/main (run: git submodule update --remote shared)")
+                    else:
+                        ok(f"shared/ is at {head[:7]}")
+            except Exception:
+                pass
+        else:
+            warn("shared/ submodule not found (or not initialized)")
+
+        if os.path.isfile("justfile"):
+            jf = open("justfile", "r", encoding="utf-8").read()
+            for target in ("shared/just/flatpak.just", "shared/just/release.just"):
+                if target in jf:
+                    ok(f"justfile uses {target}")
+                else:
+                    warn(f"justfile does not reference {target}")
+        else:
+            warn("No justfile found")
+
+        if cargo.get("version"):
+            lock_ver = read_cargo_lock_version(cargo.get("name"))
+            if lock_ver:
+                if lock_ver == cargo["version"]:
+                    ok(f"Cargo.lock matches Cargo.toml ({cargo['version']})")
+                else:
+                    fail(f"Cargo.lock ({lock_ver}) does not match Cargo.toml ({cargo['version']})")
+
+    # 2. Metainfo XML
+    if run_all or args.section == "metainfo":
+        print("\n[Metainfo & release notes]")
+        if not mi["matches"]:
+            fail("No *.metainfo.xml found in flatpak/ or data/")
+        elif len(mi["matches"]) > 1:
+            fail(f"Multiple *.metainfo.xml files found: {mi['matches']}")
+        else:
+            metainfo = mi["path"]
+            ok(f"Metainfo: {metainfo}")
+            if shutil.which("appstreamcli"):
+                res = subprocess.run(
+                    ["appstreamcli", "validate", "--no-net", metainfo],
+                    capture_output=True,
                     text=True,
-                    stderr=subprocess.DEVNULL,
-                ).strip()
-                if behind.isdigit() and int(behind) > 0:
-                    warn(f"shared/ is {behind} commit(s) behind local origin/main (run: git submodule update --remote shared)")
+                )
+                if res.returncode == 0:
+                    ok("appstreamcli validate --no-net passed")
                 else:
-                    ok(f"shared/ is at {head[:7]}")
-        except Exception:
-            pass
-    else:
-        warn("shared/ submodule not found (or not initialized)")
-
-    if os.path.isfile("justfile"):
-        jf = open("justfile", "r", encoding="utf-8").read()
-        for target in ("shared/just/flatpak.just", "shared/just/release.just"):
-            if target in jf:
-                ok(f"justfile uses {target}")
+                    fail(f"appstreamcli validation failed:\n{res.stdout}{res.stderr}".strip())
             else:
-                warn(f"justfile does not reference {target}")
-    else:
-        warn("No justfile found")
+                warn("appstreamcli not installed; skipping XML schema validation")
 
-    # 2. Cargo version consistency
-    if cargo.get("version"):
-        lock_ver = read_cargo_lock_version(cargo.get("name"))
-        if lock_ver:
-            if lock_ver == cargo["version"]:
-                ok(f"Cargo.lock matches Cargo.toml ({cargo['version']})")
+            if mi["parse_error"]:
+                fail(f"Failed to parse {metainfo}: {mi['parse_error']}")
             else:
-                fail(f"Cargo.lock ({lock_ver}) does not match Cargo.toml ({cargo['version']})")
+                root = mi["root"]
+                metainfo_id = mi["id"]
+                ln_el = root.find("./launchable[@type='desktop-id']")
+                if ln_el is not None and ln_el.text:
+                    launchable_id = ln_el.text.strip()
+                    expected_desktop = f"{metainfo_id}.desktop" if metainfo_id else None
+                    if expected_desktop and launchable_id != expected_desktop:
+                        fail(f"<launchable> ({launchable_id}) does not match <id> ({expected_desktop})")
+                    else:
+                        ok(f"Launchable matches <id> ({launchable_id})")
+                    desktop_hits = [
+                        p for p in glob.glob(f"**/{launchable_id}", recursive=True)
+                        if not p.startswith(("build-dir/", "target/", "build/", "repo/"))
+                    ]
+                    if desktop_hits:
+                        ok(f"Desktop file exists: {desktop_hits[0]}")
+                    else:
+                        warn(f"Desktop file {launchable_id} not found in repo")
 
-    # 3. Metainfo XML
-    print("\n[Metainfo & release notes]")
-    metainfos = find_one(("flatpak/*.metainfo.xml", "data/*.metainfo.xml"))
-    metainfo = metainfos[0] if len(metainfos) == 1 else None
-    releases = []
-    repo_url = ""
-    metainfo_id = None
-    launchable_id = None
+                lic_el = root.find("./project_license")
+                mi_license = lic_el.text.strip() if lic_el is not None and lic_el.text else None
+                if cargo.get("license") and mi_license:
+                    if cargo["license"] == mi_license:
+                        ok(f"License matches Cargo.toml ({mi_license})")
+                    else:
+                        warn(f"License mismatch: Cargo.toml={cargo['license']} vs metainfo={mi_license}")
 
-    if not metainfos:
-        fail("No *.metainfo.xml found in flatpak/ or data/")
-    elif len(metainfos) > 1:
-        fail(f"Multiple *.metainfo.xml files found: {metainfos}")
-    else:
-        ok(f"Metainfo: {metainfo}")
-        if shutil.which("appstreamcli"):
-            res = subprocess.run(
-                ["appstreamcli", "validate", "--no-net", metainfo],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0:
-                ok("appstreamcli validate --no-net passed")
-            else:
-                fail(f"appstreamcli validation failed:\n{res.stdout}{res.stderr}".strip())
+                releases = mi["releases"]
+                if not releases:
+                    fail("Metainfo has no <release> entries")
+                else:
+                    ok(f"Found {len(releases)} <release> entries")
+                    cargo_ver = cargo.get("version")
+                    latest_ver = releases[0].attrib.get("version", "")
+                    if cargo_ver:
+                        if latest_ver == cargo_ver:
+                            ok(f"Latest release ({latest_ver}) matches Cargo.toml ({cargo_ver})")
+                        else:
+                            fail(f"Latest release ({latest_ver}) does not match Cargo.toml ({cargo_ver})")
+
+                    seen_vers = set()
+                    dup_vers = []
+                    bad_dates = []
+                    parsed_dates = []
+                    missing_desc = []
+                    todo_desc = []
+                    missing_url = []
+
+                    for rel in releases:
+                        ver = rel.attrib.get("version", "?")
+                        if ver in seen_vers:
+                            dup_vers.append(ver)
+                        seen_vers.add(ver)
+
+                        d_str = rel.attrib.get("date", "")
+                        try:
+                            parsed_dates.append((ver, date.fromisoformat(d_str)))
+                        except ValueError:
+                            bad_dates.append(f"{ver} ({d_str or 'missing'})")
+
+                        desc = rel.find("description")
+                        if desc is None or len(desc) == 0:
+                            missing_desc.append(ver)
+                        elif "TODO" in "".join(desc.itertext()):
+                            todo_desc.append(ver)
+                        if rel.find("./url[@type='details']") is None:
+                            missing_url.append(ver)
+
+                    if dup_vers:
+                        fail(f"Duplicate <release> versions: {', '.join(dup_vers)}")
+                    else:
+                        ok("No duplicate <release> versions")
+
+                    if bad_dates:
+                        fail(f"Invalid or missing release dates: {', '.join(bad_dates)}")
+                    else:
+                        out_of_order = [
+                            f"{v1} ({d1}) before {v2} ({d2})"
+                            for (v1, d1), (v2, d2) in zip(parsed_dates, parsed_dates[1:])
+                            if d1 < d2
+                        ]
+                        if out_of_order:
+                            warn(f"Release dates out of order: {'; '.join(out_of_order)}")
+                        else:
+                            ok("Release dates are valid and newest-first")
+
+                    if todo_desc:
+                        fail(f"Releases with TODO placeholders: {', '.join(todo_desc)}")
+                    if missing_desc:
+                        msg = f"Releases missing <description>: {', '.join(missing_desc)}"
+                        (fail if latest_ver in missing_desc else warn)(msg)
+                    else:
+                        ok("All releases have <description> blocks")
+
+                    if missing_url:
+                        warn(f"Releases missing <url type=\"details\">: {', '.join(missing_url)}")
+                    else:
+                        ok("All releases have <url type=\"details\">")
+
+    # 3. Flatpak manifest
+    if run_all or args.section == "flatpak":
+        print("\n[Flatpak manifest]")
+        if not mf["matches"]:
+            warn("No Flatpak manifest found")
+        elif len(mf["matches"]) > 1:
+            fail(f"Multiple Flatpak manifests found: {mf['matches']}")
         else:
-            warn("appstreamcli not installed; skipping XML schema validation")
+            mf_meta = mf["meta"]
+            mf_text = mf_meta["raw"]
+            ok(f"Manifest: {mf['path']}")
 
-        try:
-            root = ET.parse(metainfo).getroot()
-            id_el = root.find("./id")
-            metainfo_id = id_el.text.strip() if id_el is not None and id_el.text else None
-            ln_el = root.find("./launchable[@type='desktop-id']")
-            if ln_el is not None and ln_el.text:
-                launchable_id = ln_el.text.strip()
-                expected_desktop = f"{metainfo_id}.desktop" if metainfo_id else None
-                if expected_desktop and launchable_id != expected_desktop:
-                    fail(f"<launchable> ({launchable_id}) does not match <id> ({expected_desktop})")
+            if mf_meta["app_id"] and mi["id"]:
+                if mf_meta["app_id"] == mi["id"]:
+                    ok(f"Manifest app-id matches metainfo <id> ({mi['id']})")
                 else:
-                    ok(f"Launchable matches <id> ({launchable_id})")
-                # Check desktop file exists
-                desktop_hits = glob.glob(f"**/{launchable_id}", recursive=True)
-                desktop_hits = [p for p in desktop_hits if not p.startswith(("build-dir/", "target/", "build/", "repo/"))]
-                if desktop_hits:
-                    ok(f"Desktop file exists: {desktop_hits[0]}")
-                else:
-                    warn(f"Desktop file {launchable_id} not found in repo")
+                    fail(f"Manifest app-id ({mf_meta['app_id']}) does not match metainfo <id> ({mi['id']})")
 
-            lic_el = root.find("./project_license")
-            mi_license = lic_el.text.strip() if lic_el is not None and lic_el.text else None
-            if cargo.get("license") and mi_license:
-                if cargo["license"] == mi_license:
-                    ok(f"License matches Cargo.toml ({mi_license})")
-                else:
-                    warn(f"License mismatch: Cargo.toml={cargo['license']} vs metainfo={mi_license}")
+            if re.search(r"sed\s+.*<release\s+version=", mf_text):
+                fail("Manifest rewrites <release version=...> with sed (overwrites old versions!)")
+            else:
+                ok("Manifest does not rewrite release versions with sed")
 
-            for url_type in ("vcs-browser", "homepage"):
-                el = root.find(f"./url[@type='{url_type}']")
-                if el is not None and el.text and "github.com/" in el.text:
-                    repo_url = el.text.strip().rstrip("/")
+            if mi["path"]:
+                mi_name = os.path.basename(mi["path"])
+                if mi_name in mf_text:
+                    ok(f"Manifest references {mi_name}")
+                else:
+                    warn(f"Manifest does not mention {mi_name} (may be installed via meson/build system)")
+
+            missing_assets = []
+            for m in re.finditer(r"\binstall\s+-Dm?\d+\s+([^\s\"']+)", mf_text):
+                src = m.group(1)
+                if src.startswith(("target/", "build/", "/")) or "$" in src:
+                    continue
+                if not glob.glob(src):
+                    missing_assets.append(src)
+            if missing_assets:
+                fail(f"Manifest install commands reference missing file(s): {', '.join(missing_assets)}")
+            elif "install -D" in mf_text:
+                ok("Manifest install source files exist")
+
+    # 4. GitHub Actions workflows
+    if run_all or args.section == "ci":
+        print("\n[GitHub Actions workflows]")
+        wf_files = sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))
+        if not wf_files:
+            warn("No workflows found in .github/workflows/")
+        else:
+            combined = {wf: open(wf, "r", encoding="utf-8").read() for wf in wf_files}
+            if any("irelandqlan/shared/.github/workflows/ci.yml" in t for t in combined.values()):
+                ok("Uses shared reusable ci.yml workflow")
+            else:
+                warn("Not yet using irelandqlan/shared/.github/workflows/ci.yml")
+
+            release_caller = None
+            for wf, text in combined.items():
+                if "irelandqlan/shared/.github/workflows/flatpak-release.yml" in text:
+                    release_caller = wf
                     break
-
-            releases = root.findall("./releases/release")
-            if not releases:
-                fail("Metainfo has no <release> entries")
-            else:
-                ok(f"Found {len(releases)} <release> entries")
-                cargo_ver = cargo.get("version")
-                latest_ver = releases[0].attrib.get("version", "")
-                if cargo_ver:
-                    if latest_ver == cargo_ver:
-                        ok(f"Latest release ({latest_ver}) matches Cargo.toml ({cargo_ver})")
+            if release_caller:
+                ok(f"Uses shared reusable flatpak-release.yml workflow ({release_caller})")
+                if mf["meta"] and mf["meta"].get("runtime_version"):
+                    m_rv = re.search(r"runtime-version:\s*['\"]?([^'\"\s#]+)['\"]?", combined[release_caller])
+                    ci_rv = m_rv.group(1) if m_rv else "50"
+                    if ci_rv == mf["meta"]["runtime_version"]:
+                        ok(f"CI runtime-version ({ci_rv}) matches manifest")
                     else:
-                        fail(f"Latest release ({latest_ver}) does not match Cargo.toml ({cargo_ver})")
-
-                seen_vers = set()
-                dup_vers = []
-                bad_dates = []
-                parsed_dates = []
-                missing_desc = []
-                todo_desc = []
-                missing_url = []
-
-                for rel in releases:
-                    ver = rel.attrib.get("version", "?")
-                    if ver in seen_vers:
-                        dup_vers.append(ver)
-                    seen_vers.add(ver)
-
-                    d_str = rel.attrib.get("date", "")
-                    try:
-                        parsed_dates.append((ver, date.fromisoformat(d_str)))
-                    except ValueError:
-                        bad_dates.append(f"{ver} ({d_str or 'missing'})")
-
-                    desc = rel.find("description")
-                    if desc is None or len(desc) == 0:
-                        missing_desc.append(ver)
-                    elif "TODO" in "".join(desc.itertext()):
-                        todo_desc.append(ver)
-                    if rel.find("./url[@type='details']") is None:
-                        missing_url.append(ver)
-
-                if dup_vers:
-                    fail(f"Duplicate <release> versions: {', '.join(dup_vers)}")
-                else:
-                    ok("No duplicate <release> versions")
-
-                if bad_dates:
-                    fail(f"Invalid or missing release dates: {', '.join(bad_dates)}")
-                else:
-                    out_of_order = []
-                    for (v1, d1), (v2, d2) in zip(parsed_dates, parsed_dates[1:]):
-                        if d1 < d2:
-                            out_of_order.append(f"{v1} ({d1}) before {v2} ({d2})")
-                    if out_of_order:
-                        warn(f"Release dates out of order: {'; '.join(out_of_order)}")
-                    else:
-                        ok("Release dates are valid and newest-first")
-
-                if todo_desc:
-                    fail(f"Releases with TODO placeholders: {', '.join(todo_desc)}")
-                if missing_desc:
-                    latest_missing = latest_ver in missing_desc
-                    msg = f"Releases missing <description>: {', '.join(missing_desc)}"
-                    (fail if latest_missing else warn)(msg)
-                else:
-                    ok("All releases have <description> blocks")
-
-                if missing_url:
-                    warn(f"Releases missing <url type=\"details\">: {', '.join(missing_url)}")
-                else:
-                    ok("All releases have <url type=\"details\">")
-        except ET.ParseError as e:
-            fail(f"Failed to parse {metainfo}: {e}")
-
-    # 4. Flatpak manifest
-    print("\n[Flatpak manifest]")
-    manifests = find_one(MANIFEST_PATTERNS)
-    mf_meta = None
-    if not manifests:
-        warn("No Flatpak manifest found")
-    elif len(manifests) > 1:
-        fail(f"Multiple Flatpak manifests found: {manifests}")
-    else:
-        manifest = manifests[0]
-        mf_meta = read_manifest_meta(manifest)
-        mf_text = mf_meta["raw"]
-        ok(f"Manifest: {manifest}")
-
-        if mf_meta["app_id"] and metainfo_id:
-            if mf_meta["app_id"] == metainfo_id:
-                ok(f"Manifest app-id matches metainfo <id> ({metainfo_id})")
+                        fail(f"CI runtime-version ({ci_rv}) does not match manifest ({mf['meta']['runtime_version']})")
             else:
-                fail(f"Manifest app-id ({mf_meta['app_id']}) does not match metainfo <id> ({metainfo_id})")
+                warn("Not yet using irelandqlan/shared/.github/workflows/flatpak-release.yml")
 
-        if re.search(r"sed\s+.*<release\s+version=", mf_text):
-            fail("Manifest rewrites <release version=...> with sed (overwrites old versions!)")
-        else:
-            ok("Manifest does not rewrite release versions with sed")
+            tag_workflows = [
+                wf for wf, text in combined.items()
+                if re.search(r"tags:\s*(\[\s*['\"]v\*['\"]\s*\]|\n\s*-\s*['\"]v\*['\"])", text)
+            ]
+            if len(tag_workflows) > 1:
+                warn(f"Multiple workflows trigger on v* tags: {', '.join(tag_workflows)}")
+            elif len(tag_workflows) == 1:
+                ok(f"Single v* tag release workflow ({tag_workflows[0]})")
 
-        if metainfo:
-            mi_name = os.path.basename(metainfo)
-            if mi_name in mf_text:
-                ok(f"Manifest references {mi_name}")
-            else:
-                warn(f"Manifest does not mention {mi_name} (may be installed via meson/build system)")
-
-        # Check source files referenced by `install -Dm... <src>` exist (skip build outputs)
-        missing_assets = []
-        for m in re.finditer(r"\binstall\s+-Dm?\d+\s+([^\s\"']+)", mf_text):
-            src = m.group(1)
-            if src.startswith(("target/", "build/", "/")) or "$" in src:
-                continue
-            if not glob.glob(src):
-                missing_assets.append(src)
-        if missing_assets:
-            fail(f"Manifest install commands reference missing file(s): {', '.join(missing_assets)}")
-        elif "install -D" in mf_text:
-            ok("Manifest install source files exist")
-
-    # 5. GitHub Actions workflows
-    print("\n[GitHub Actions workflows]")
-    wf_files = sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))
-    if not wf_files:
-        warn("No workflows found in .github/workflows/")
-    else:
-        combined = {wf: open(wf, "r", encoding="utf-8").read() for wf in wf_files}
-        if any("irelandqlan/shared/.github/workflows/ci.yml" in t for t in combined.values()):
-            ok("Uses shared reusable ci.yml workflow")
-        else:
-            warn("Not yet using irelandqlan/shared/.github/workflows/ci.yml")
-
-        release_caller = None
-        for wf, text in combined.items():
-            if "irelandqlan/shared/.github/workflows/flatpak-release.yml" in text:
-                release_caller = wf
-                break
-        if release_caller:
-            ok(f"Uses shared reusable flatpak-release.yml workflow ({release_caller})")
-            # Check runtime-version matches manifest
-            if mf_meta and mf_meta.get("runtime_version"):
-                wf_text = combined[release_caller]
-                m_rv = re.search(r"runtime-version:\s*['\"]?([^'\"\s#]+)['\"]?", wf_text)
-                ci_rv = m_rv.group(1) if m_rv else "50"
-                if ci_rv == mf_meta["runtime_version"]:
-                    ok(f"CI runtime-version ({ci_rv}) matches manifest")
-                else:
-                    fail(f"CI runtime-version ({ci_rv}) does not match manifest ({mf_meta['runtime_version']})")
-        else:
-            warn("Not yet using irelandqlan/shared/.github/workflows/flatpak-release.yml")
-
-        tag_workflows = [
-            wf for wf, text in combined.items()
-            if re.search(r"tags:\s*(\[\s*['\"]v\*['\"]\s*\]|\n\s*-\s*['\"]v\*['\"])", text)
-        ]
-        if len(tag_workflows) > 1:
-            warn(f"Multiple workflows trigger on v* tags: {', '.join(tag_workflows)}")
-        elif len(tag_workflows) == 1:
-            ok(f"Single v* tag release workflow ({tag_workflows[0]})")
-
-    # 6. Optional GitHub Releases parity check
-    if args.github:
+    # 5. GitHub Releases parity
+    if run_all or args.section == "github":
         print("\n[GitHub Releases parity]")
         if not shutil.which("gh"):
             warn("gh CLI not installed; skipping GitHub release check")
         else:
             slug = ""
-            if "github.com/" in repo_url:
-                slug = repo_url.split("github.com/", 1)[1].strip("/")
+            if "github.com/" in mi["repo_url"]:
+                slug = mi["repo_url"].split("github.com/", 1)[1].strip("/")
             else:
                 try:
                     remote = subprocess.check_output(["git", "remote", "get-url", "origin"], text=True).strip()
@@ -399,7 +417,7 @@ def main():
                     warn(f"gh api failed for {slug}: {res.stderr.strip()}")
                 else:
                     gh_tags = {r["tag_name"].lstrip("v") for r in json.loads(res.stdout)}
-                    mi_vers = {rel.attrib.get("version", "") for rel in releases}
+                    mi_vers = {rel.attrib.get("version", "") for rel in mi["releases"]}
                     only_gh = sorted(gh_tags - mi_vers, reverse=True)
                     only_mi = sorted(mi_vers - gh_tags, reverse=True)
                     if not only_gh and not only_mi:
