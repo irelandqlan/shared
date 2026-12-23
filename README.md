@@ -14,7 +14,7 @@ Copy a starter from `templates/` into the repo:
 
 App-specific modules (e.g. `mod service 'just/service.just'`) and recipes (e.g. `demo`, `clean`) stay in each app's repo.
 
-## Verification & Profiles (`.shared.toml`)
+## Verification
 
 ```bash
 just verify           # list verify subcommands
@@ -26,11 +26,7 @@ just verify ci        # reusable workflow callers, runtime-version parity
 just verify github    # GitHub Releases parity via gh CLI
 ```
 
-Without `.shared.toml`, `verify.py` auto-detects which features exist and prints a short `ℹ️` note if a repo isn't packaged as Flatpak (without failing). Add an optional `.shared.toml` to strictly require specific features:
-
-```toml
-features = ["rust", "shared", "ci", "flatpak", "metainfo", "github"]
-```
+`verify.py` auto-detects what applies to each repo with zero config files. If a repo isn't packaged as Flatpak (or has no `metainfo.xml` / CI workflows), it prints a short `ℹ️` note and skips those checks without failing.
 
 ## Auto-detection
 

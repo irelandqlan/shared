@@ -12,11 +12,6 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-try:
-    import tomllib
-except ImportError:
-    tomllib = None
-
 
 MANIFEST_PATTERNS = (
     "flatpak/*.yaml",
@@ -27,7 +22,6 @@ MANIFEST_PATTERNS = (
     "io.github.*.json",
 )
 SECTIONS = ("all", "shared", "metainfo", "flatpak", "ci", "github")
-KNOWN_FEATURES = {"shared", "rust", "flatpak", "metainfo", "ci", "github"}
 
 
 def find_one(patterns):
@@ -83,30 +77,6 @@ def read_manifest_meta(manifest_path):
         if m_rv:
             meta["runtime_version"] = m_rv.group(1)
     return meta
-
-
-def load_shared_config():
-    """Load optional .shared.toml. Returns (features_set_or_None, error_str_or_None)."""
-    if not os.path.isfile(".shared.toml"):
-        return None, None
-    raw = open(".shared.toml", "rb").read()
-    if tomllib is not None:
-        try:
-            data = tomllib.loads(raw.decode("utf-8"))
-        except Exception as e:
-            return None, f"Failed to parse .shared.toml: {e}"
-        feats = data.get("features")
-    else:
-        m = re.search(r"(?ms)^features\s*=\s*\[(.*?)\]", raw.decode("utf-8"))
-        feats = re.findall(r'["\']([^"\']+)["\']', m.group(1)) if m else None
-    if feats is None:
-        return None, None
-    if not isinstance(feats, list) or not all(isinstance(x, str) for x in feats):
-        return None, ".shared.toml 'features' must be a list of strings"
-    unknown = sorted(set(feats) - KNOWN_FEATURES)
-    if unknown:
-        return None, f"Unknown feature(s) in .shared.toml: {', '.join(unknown)}"
-    return set(feats), None
 
 
 def load_metainfo_context():
@@ -168,36 +138,22 @@ def main():
     cargo = read_cargo_meta()
     mi = load_metainfo_context()
     mf = load_manifest_context()
-    configured_features, cfg_err = load_shared_config()
 
-    if cfg_err:
-        print(f"Verifying {os.path.basename(os.getcwd())} ({args.section})")
-        fail(cfg_err)
-        print(f"\nSummary: {errors} error(s), {warnings} warning(s)")
-        sys.exit(1)
-
-    if configured_features is not None:
-        features = configured_features
-        profile_label = f".shared.toml: {', '.join(sorted(features))}"
-    else:
-        features = set()
-        if os.path.isdir("shared/just") or os.path.isfile("justfile"):
-            features.add("shared")
-        if cargo:
-            features.add("rust")
-        if mf["matches"]:
-            features.add("flatpak")
-        if mi["matches"]:
-            features.add("metainfo")
-        if glob.glob(".github/workflows/*.yml") or glob.glob(".github/workflows/*.yaml"):
-            features.add("ci")
-        features.add("github")
-        profile_label = f"auto-detected: {', '.join(sorted(features))}"
+    features = set()
+    if os.path.isdir("shared/just") or os.path.isfile("justfile"):
+        features.add("shared")
+    if cargo:
+        features.add("rust")
+    if mf["matches"]:
+        features.add("flatpak")
+    if mi["matches"]:
+        features.add("metainfo")
+    if glob.glob(".github/workflows/*.yml") or glob.glob(".github/workflows/*.yaml"):
+        features.add("ci")
+    features.add("github")
 
     repo_name = os.path.basename(os.getcwd())
-    print(f"Verifying {repo_name} ({args.section}) [{profile_label}]")
-
-    explicit_profile = configured_features is not None
+    print(f"Verifying {repo_name} ({args.section}) [detected: {', '.join(sorted(features))}]")
 
     # 1. Shared submodule & justfile
     if run_all or args.section == "shared":
@@ -221,8 +177,6 @@ def main():
                         ok(f"shared/ is at {head[:7]}")
             except Exception:
                 pass
-        elif explicit_profile and "shared" in features:
-            fail("shared/ submodule required by .shared.toml but not found")
         else:
             warn("shared/ submodule not found (or not initialized)")
 
@@ -252,7 +206,7 @@ def main():
     if args.section == "metainfo" or (run_all and "metainfo" in features):
         print("\n[Metainfo & release notes]")
         if not mi["matches"]:
-            if explicit_profile and "metainfo" in features or args.section == "metainfo":
+            if args.section == "metainfo":
                 fail("No *.metainfo.xml found in flatpak/ or data/")
             else:
                 info("No metainfo.xml found")
@@ -380,13 +334,13 @@ def main():
                         ok("All releases have <url type=\"details\">")
     elif run_all:
         print("\n[Metainfo & release notes]")
-        info("Not using metainfo (no *.metainfo.xml detected; add \"metainfo\" to .shared.toml to require it)")
+        info("Not using metainfo (no *.metainfo.xml found)")
 
     # 3. Flatpak manifest
     if args.section == "flatpak" or (run_all and "flatpak" in features):
         print("\n[Flatpak manifest]")
         if not mf["matches"]:
-            if (explicit_profile and "flatpak" in features) or args.section == "flatpak":
+            if args.section == "flatpak":
                 fail("No Flatpak manifest found")
             else:
                 info("Not packaged as Flatpak")
@@ -428,17 +382,14 @@ def main():
                 ok("Manifest install source files exist")
     elif run_all:
         print("\n[Flatpak manifest]")
-        info("Not packaged as Flatpak (no manifest detected; add \"flatpak\" to .shared.toml to require it)")
+        info("Not packaged as Flatpak (no manifest found)")
 
     # 4. GitHub Actions workflows
     if args.section == "ci" or (run_all and "ci" in features):
         print("\n[GitHub Actions workflows]")
         wf_files = sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))
         if not wf_files:
-            if explicit_profile and "ci" in features:
-                fail("No workflows found in .github/workflows/ (required by .shared.toml)")
-            else:
-                warn("No workflows found in .github/workflows/")
+            warn("No workflows found in .github/workflows/")
         else:
             combined = {wf: open(wf, "r", encoding="utf-8").read() for wf in wf_files}
             if any("irelandqlan/shared/.github/workflows/ci.yml" in t for t in combined.values()):
@@ -474,7 +425,7 @@ def main():
                 ok(f"Single v* tag release workflow ({tag_workflows[0]})")
     elif run_all:
         print("\n[GitHub Actions workflows]")
-        info("No CI workflows configured (add \"ci\" to .shared.toml to require them)")
+        info("No CI workflows configured")
 
     # 5. GitHub Releases parity
     if args.section == "github" or (run_all and "github" in features):
