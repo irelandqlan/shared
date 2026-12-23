@@ -13,6 +13,7 @@ git submodule add https://github.com/irelandqlan/shared shared
 ```just
 mod flatpak 'shared/just/flatpak.just'
 mod release 'shared/just/release.just'
+mod verify 'shared/just/verify.just'
 import 'shared/just/common.just'
 
 default:
