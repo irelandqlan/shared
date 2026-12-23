@@ -5,15 +5,15 @@ Shared `just` recipes and reusable GitHub Actions workflows for Rust/GTK/Flatpak
 ## Adding to an app
 
 ```bash
-git submodule add https://github.com/irelandqlan/shared just/shared
+git submodule add https://github.com/irelandqlan/shared shared
 ```
 
 ### `justfile`
 
 ```just
-mod flatpak 'just/shared/flatpak.just'
-mod release 'just/shared/release.just'
-import 'just/shared/common.just'
+mod flatpak 'shared/just/flatpak.just'
+mod release 'shared/just/release.just'
+import 'shared/just/common.just'
 
 default:
     @just --list --list-submodules

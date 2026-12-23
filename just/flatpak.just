@@ -1,4 +1,4 @@
-# Generic drop-in Flatpak packaging & bundle recipes (mounted at just/shared/).
+# Generic drop-in Flatpak packaging & bundle recipes (mounted at shared/).
 # Auto-detects Flatpak manifests in flatpak/*.{yaml,yml} or root io.github.*.{yaml,yml,json}.
 
 set working-directory := '../..'

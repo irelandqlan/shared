@@ -1,4 +1,4 @@
-# Generic drop-in release & branch management recipes (mounted at just/shared/).
+# Generic drop-in release & branch management recipes (mounted at shared/).
 # Auto-detects the app's *.metainfo.xml (in flatpak/ or data/), repo URL, and default branch (master/main).
 
 set working-directory := '../..'
