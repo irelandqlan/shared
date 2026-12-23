@@ -1,0 +1,13 @@
+name: Build and Release Flatpak
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  release:
+    uses: irelandqlan/shared/.github/workflows/flatpak-release.yml@main
+    permissions:
+      contents: write

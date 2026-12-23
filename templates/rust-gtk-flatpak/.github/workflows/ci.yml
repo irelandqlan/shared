@@ -1,0 +1,11 @@
+name: CI
+
+on:
+  push:
+    branches: ["master", "develop"]
+  pull_request:
+    branches: ["master", "develop"]
+
+jobs:
+  ci:
+    uses: irelandqlan/shared/.github/workflows/ci.yml@main

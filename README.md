@@ -1,6 +1,6 @@
 # shared
 
-Shared `just` recipes and reusable GitHub Actions workflows for Rust/GTK/Flatpak apps.
+Shared `just` recipes, reusable GitHub Actions workflows, verification checks, and minimal starter templates.
 
 ## Adding to an app
 
@@ -8,54 +8,28 @@ Shared `just` recipes and reusable GitHub Actions workflows for Rust/GTK/Flatpak
 git submodule add https://github.com/irelandqlan/shared shared
 ```
 
-### `justfile`
-
-```just
-mod flatpak 'shared/just/flatpak.just'
-mod release 'shared/just/release.just'
-mod verify 'shared/just/verify.just'
-import 'shared/just/common.just'
-
-default:
-    @just --list --list-submodules
-
-run *args:
-    cargo run -- {{args}}
-```
+Copy a starter from `templates/` into the repo:
+- `templates/rust-gtk-flatpak/` — Rust + GTK4/Libadwaita desktop app with Flatpak packaging
+- `templates/rust-cli/` — plain Rust CLI or library (no Flatpak)
 
 App-specific modules (e.g. `mod service 'just/service.just'`) and recipes (e.g. `demo`, `clean`) stay in each app's repo.
 
-### `.github/workflows/ci.yml`
+## Verification & Profiles (`.shared.toml`)
 
-```yaml
-name: CI
-
-on:
-  push:
-    branches: ["master", "develop"]
-  pull_request:
-    branches: ["master", "develop"]
-
-jobs:
-  ci:
-    uses: irelandqlan/shared/.github/workflows/ci.yml@main
+```bash
+just verify           # list verify subcommands
+just verify all       # run all checks (including GitHub Releases parity)
+just verify shared    # submodule freshness, justfile wiring, Cargo.lock parity
+just verify metainfo  # XML validation, release notes, dates, desktop file, license
+just verify flatpak   # manifest, app-id parity, sed bug, install assets
+just verify ci        # reusable workflow callers, runtime-version parity
+just verify github    # GitHub Releases parity via gh CLI
 ```
 
-### `.github/workflows/flatpak.yml`
+Without `.shared.toml`, `verify.py` auto-detects which features exist and prints a short `ℹ️` note if a repo isn't packaged as Flatpak (without failing). Add an optional `.shared.toml` to strictly require specific features:
 
-```yaml
-name: Build and Release Flatpak
-
-on:
-  push:
-    tags: ["v*"]
-  workflow_dispatch:
-
-jobs:
-  release:
-    uses: irelandqlan/shared/.github/workflows/flatpak-release.yml@main
-    permissions:
-      contents: write
+```toml
+features = ["rust", "shared", "ci", "flatpak", "metainfo", "github"]
 ```
 
 ## Auto-detection

@@ -12,6 +12,11 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
 
 MANIFEST_PATTERNS = (
     "flatpak/*.yaml",
@@ -22,6 +27,7 @@ MANIFEST_PATTERNS = (
     "io.github.*.json",
 )
 SECTIONS = ("all", "shared", "metainfo", "flatpak", "ci", "github")
+KNOWN_FEATURES = {"shared", "rust", "flatpak", "metainfo", "ci", "github"}
 
 
 def find_one(patterns):
@@ -79,6 +85,30 @@ def read_manifest_meta(manifest_path):
     return meta
 
 
+def load_shared_config():
+    """Load optional .shared.toml. Returns (features_set_or_None, error_str_or_None)."""
+    if not os.path.isfile(".shared.toml"):
+        return None, None
+    raw = open(".shared.toml", "rb").read()
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(raw.decode("utf-8"))
+        except Exception as e:
+            return None, f"Failed to parse .shared.toml: {e}"
+        feats = data.get("features")
+    else:
+        m = re.search(r"(?ms)^features\s*=\s*\[(.*?)\]", raw.decode("utf-8"))
+        feats = re.findall(r'["\']([^"\']+)["\']', m.group(1)) if m else None
+    if feats is None:
+        return None, None
+    if not isinstance(feats, list) or not all(isinstance(x, str) for x in feats):
+        return None, ".shared.toml 'features' must be a list of strings"
+    unknown = sorted(set(feats) - KNOWN_FEATURES)
+    if unknown:
+        return None, f"Unknown feature(s) in .shared.toml: {', '.join(unknown)}"
+    return set(feats), None
+
+
 def load_metainfo_context():
     """Silently gather metainfo path, root, id, repo_url, and releases for cross-checks."""
     metainfos = find_one(("flatpak/*.metainfo.xml", "data/*.metainfo.xml"))
@@ -122,6 +152,9 @@ def main():
     def ok(msg):
         print(f"  ✅ {msg}")
 
+    def info(msg):
+        print(f"  ℹ️  {msg}")
+
     def warn(msg):
         nonlocal warnings
         warnings += 1
@@ -132,12 +165,39 @@ def main():
         errors += 1
         print(f"  ❌ {msg}")
 
-    repo_name = os.path.basename(os.getcwd())
-    print(f"Verifying {repo_name} ({args.section})")
-
     cargo = read_cargo_meta()
     mi = load_metainfo_context()
     mf = load_manifest_context()
+    configured_features, cfg_err = load_shared_config()
+
+    if cfg_err:
+        print(f"Verifying {os.path.basename(os.getcwd())} ({args.section})")
+        fail(cfg_err)
+        print(f"\nSummary: {errors} error(s), {warnings} warning(s)")
+        sys.exit(1)
+
+    if configured_features is not None:
+        features = configured_features
+        profile_label = f".shared.toml: {', '.join(sorted(features))}"
+    else:
+        features = set()
+        if os.path.isdir("shared/just") or os.path.isfile("justfile"):
+            features.add("shared")
+        if cargo:
+            features.add("rust")
+        if mf["matches"]:
+            features.add("flatpak")
+        if mi["matches"]:
+            features.add("metainfo")
+        if glob.glob(".github/workflows/*.yml") or glob.glob(".github/workflows/*.yaml"):
+            features.add("ci")
+        features.add("github")
+        profile_label = f"auto-detected: {', '.join(sorted(features))}"
+
+    repo_name = os.path.basename(os.getcwd())
+    print(f"Verifying {repo_name} ({args.section}) [{profile_label}]")
+
+    explicit_profile = configured_features is not None
 
     # 1. Shared submodule & justfile
     if run_all or args.section == "shared":
@@ -161,20 +221,26 @@ def main():
                         ok(f"shared/ is at {head[:7]}")
             except Exception:
                 pass
+        elif explicit_profile and "shared" in features:
+            fail("shared/ submodule required by .shared.toml but not found")
         else:
             warn("shared/ submodule not found (or not initialized)")
 
         if os.path.isfile("justfile"):
             jf = open("justfile", "r", encoding="utf-8").read()
-            for target in ("shared/just/flatpak.just", "shared/just/release.just"):
-                if target in jf:
-                    ok(f"justfile uses {target}")
+            if "flatpak" in features:
+                if "shared/just/flatpak.just" in jf:
+                    ok("justfile uses shared/just/flatpak.just")
                 else:
-                    warn(f"justfile does not reference {target}")
+                    warn("justfile does not reference shared/just/flatpak.just")
+            if "shared/just/release.just" in jf:
+                ok("justfile uses shared/just/release.just")
+            else:
+                warn("justfile does not reference shared/just/release.just")
         else:
             warn("No justfile found")
 
-        if cargo.get("version"):
+        if "rust" in features and cargo.get("version"):
             lock_ver = read_cargo_lock_version(cargo.get("name"))
             if lock_ver:
                 if lock_ver == cargo["version"]:
@@ -183,10 +249,13 @@ def main():
                     fail(f"Cargo.lock ({lock_ver}) does not match Cargo.toml ({cargo['version']})")
 
     # 2. Metainfo XML
-    if run_all or args.section == "metainfo":
+    if args.section == "metainfo" or (run_all and "metainfo" in features):
         print("\n[Metainfo & release notes]")
         if not mi["matches"]:
-            fail("No *.metainfo.xml found in flatpak/ or data/")
+            if explicit_profile and "metainfo" in features or args.section == "metainfo":
+                fail("No *.metainfo.xml found in flatpak/ or data/")
+            else:
+                info("No metainfo.xml found")
         elif len(mi["matches"]) > 1:
             fail(f"Multiple *.metainfo.xml files found: {mi['matches']}")
         else:
@@ -223,8 +292,7 @@ def main():
                     for dirpath, dirnames, filenames in os.walk("."):
                         dirnames[:] = [d for d in dirnames if d not in skip_dirs]
                         if launchable_id in filenames:
-                            rel_p = os.path.relpath(os.path.join(dirpath, launchable_id), ".")
-                            desktop_hits.append(rel_p)
+                            desktop_hits.append(os.path.relpath(os.path.join(dirpath, launchable_id), "."))
                             break
                     if desktop_hits:
                         ok(f"Desktop file exists: {desktop_hits[0]}")
@@ -310,12 +378,18 @@ def main():
                         warn(f"Releases missing <url type=\"details\">: {', '.join(missing_url)}")
                     else:
                         ok("All releases have <url type=\"details\">")
+    elif run_all:
+        print("\n[Metainfo & release notes]")
+        info("Not using metainfo (no *.metainfo.xml detected; add \"metainfo\" to .shared.toml to require it)")
 
     # 3. Flatpak manifest
-    if run_all or args.section == "flatpak":
+    if args.section == "flatpak" or (run_all and "flatpak" in features):
         print("\n[Flatpak manifest]")
         if not mf["matches"]:
-            warn("No Flatpak manifest found")
+            if (explicit_profile and "flatpak" in features) or args.section == "flatpak":
+                fail("No Flatpak manifest found")
+            else:
+                info("Not packaged as Flatpak")
         elif len(mf["matches"]) > 1:
             fail(f"Multiple Flatpak manifests found: {mf['matches']}")
         else:
@@ -352,13 +426,19 @@ def main():
                 fail(f"Manifest install commands reference missing file(s): {', '.join(missing_assets)}")
             elif "install -D" in mf_text:
                 ok("Manifest install source files exist")
+    elif run_all:
+        print("\n[Flatpak manifest]")
+        info("Not packaged as Flatpak (no manifest detected; add \"flatpak\" to .shared.toml to require it)")
 
     # 4. GitHub Actions workflows
-    if run_all or args.section == "ci":
+    if args.section == "ci" or (run_all and "ci" in features):
         print("\n[GitHub Actions workflows]")
         wf_files = sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))
         if not wf_files:
-            warn("No workflows found in .github/workflows/")
+            if explicit_profile and "ci" in features:
+                fail("No workflows found in .github/workflows/ (required by .shared.toml)")
+            else:
+                warn("No workflows found in .github/workflows/")
         else:
             combined = {wf: open(wf, "r", encoding="utf-8").read() for wf in wf_files}
             if any("irelandqlan/shared/.github/workflows/ci.yml" in t for t in combined.values()):
@@ -366,22 +446,23 @@ def main():
             else:
                 warn("Not yet using irelandqlan/shared/.github/workflows/ci.yml")
 
-            release_caller = None
-            for wf, text in combined.items():
-                if "irelandqlan/shared/.github/workflows/flatpak-release.yml" in text:
-                    release_caller = wf
-                    break
-            if release_caller:
-                ok(f"Uses shared reusable flatpak-release.yml workflow ({release_caller})")
-                if mf["meta"] and mf["meta"].get("runtime_version"):
-                    m_rv = re.search(r"runtime-version:\s*['\"]?([^'\"\s#]+)['\"]?", combined[release_caller])
-                    ci_rv = m_rv.group(1) if m_rv else "50"
-                    if ci_rv == mf["meta"]["runtime_version"]:
-                        ok(f"CI runtime-version ({ci_rv}) matches manifest")
-                    else:
-                        fail(f"CI runtime-version ({ci_rv}) does not match manifest ({mf['meta']['runtime_version']})")
-            else:
-                warn("Not yet using irelandqlan/shared/.github/workflows/flatpak-release.yml")
+            if "flatpak" in features:
+                release_caller = None
+                for wf, text in combined.items():
+                    if "irelandqlan/shared/.github/workflows/flatpak-release.yml" in text:
+                        release_caller = wf
+                        break
+                if release_caller:
+                    ok(f"Uses shared reusable flatpak-release.yml workflow ({release_caller})")
+                    if mf["meta"] and mf["meta"].get("runtime_version"):
+                        m_rv = re.search(r"runtime-version:\s*['\"]?([^'\"\s#]+)['\"]?", combined[release_caller])
+                        ci_rv = m_rv.group(1) if m_rv else "50"
+                        if ci_rv == mf["meta"]["runtime_version"]:
+                            ok(f"CI runtime-version ({ci_rv}) matches manifest")
+                        else:
+                            fail(f"CI runtime-version ({ci_rv}) does not match manifest ({mf['meta']['runtime_version']})")
+                else:
+                    warn("Not yet using irelandqlan/shared/.github/workflows/flatpak-release.yml")
 
             tag_workflows = [
                 wf for wf, text in combined.items()
@@ -391,11 +472,16 @@ def main():
                 warn(f"Multiple workflows trigger on v* tags: {', '.join(tag_workflows)}")
             elif len(tag_workflows) == 1:
                 ok(f"Single v* tag release workflow ({tag_workflows[0]})")
+    elif run_all:
+        print("\n[GitHub Actions workflows]")
+        info("No CI workflows configured (add \"ci\" to .shared.toml to require them)")
 
     # 5. GitHub Releases parity
-    if run_all or args.section == "github":
+    if args.section == "github" or (run_all and "github" in features):
         print("\n[GitHub Releases parity]")
-        if not shutil.which("gh"):
+        if not mi["path"]:
+            info("Skipping metainfo↔GitHub parity (no metainfo.xml in this repo)")
+        elif not shutil.which("gh"):
             warn("gh CLI not installed; skipping GitHub release check")
         else:
             slug = ""

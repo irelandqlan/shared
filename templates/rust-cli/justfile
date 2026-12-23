@@ -1,0 +1,12 @@
+# Rust CLI/library justfile
+# Uses shared recipes from shared/.
+
+mod release 'shared/just/release.just'
+mod verify 'shared/just/verify.just'
+import 'shared/just/common.just'
+
+default:
+    @just --list --list-submodules
+
+run *args:
+    cargo run -- {{args}}
