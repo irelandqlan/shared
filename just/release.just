@@ -7,7 +7,7 @@ set working-directory := '../..'
 default:
     @just --list release
 
-# Safely merge develop into master (or main) and push
+# Safely merge develop into master (or main), pushing if 'origin' is configured
 merge:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -23,27 +23,44 @@ merge:
         base="main"
     fi
 
+    has_origin=false
+    if git remote get-url origin >/dev/null 2>&1; then
+        has_origin=true
+    fi
+
     echo "==> Running tests before merge..."
     cargo test --quiet
 
-    echo "==> Fetching latest changes from GitHub..."
-    git fetch origin
+    if [ "$has_origin" = true ]; then
+        echo "==> Fetching latest changes from GitHub..."
+        git fetch origin
+    else
+        echo "ℹ️  No 'origin' remote configured; merging locally only."
+    fi
 
     echo "==> Switching to ${base}..."
     git checkout "$base"
-    git pull --rebase origin "$base"
+    if [ "$has_origin" = true ]; then
+        git pull --rebase origin "$base"
+    fi
 
     echo "==> Merging develop into ${base}..."
     git merge develop -m "Merge branch 'develop' into ${base}"
 
-    echo "==> Pushing ${base} to GitHub..."
-    git push origin "$base"
+    if [ "$has_origin" = true ]; then
+        echo "==> Pushing ${base} to GitHub..."
+        git push origin "$base"
+    fi
 
     echo "==> Switching back to develop..."
     git checkout develop
 
     echo ""
-    echo "✅ Successfully merged develop into ${base} and pushed to GitHub!"
+    if [ "$has_origin" = true ]; then
+        echo "✅ Successfully merged develop into ${base} and pushed to GitHub!"
+    else
+        echo "✅ Successfully merged develop into ${base} (local only; no 'origin' remote)."
+    fi
 
 # Add or edit release notes in metainfo.xml for a version (e.g.: just release notes 0.8.1)
 notes version:
@@ -140,7 +157,7 @@ notes version:
     echo ""
     echo "Next: commit ${metainfo} and run: just release create ${version}"
 
-# Create, tag, and push a new release (e.g.: just release create 0.8.1)
+# Create and tag a new release, pushing if 'origin' is configured (e.g.: just release create 0.8.1)
 create version:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -226,20 +243,35 @@ create version:
     echo "==> Committing release bump..."
     git commit -am "chore: bump version to ${version}"
 
+    has_origin=false
+    if git remote get-url origin >/dev/null 2>&1; then
+        has_origin=true
+    fi
+
     echo "==> Creating git tag v${version}..."
     git tag -a "v${version}" -m "Release v${version}"
 
-    echo "==> Pushing commit and tag to GitHub..."
-    git push origin "$base"
-    git push origin "v${version}"
+    if [ "$has_origin" = true ]; then
+        echo "==> Pushing commit and tag to GitHub..."
+        git push origin "$base"
+        git push origin "v${version}"
+    else
+        echo "ℹ️  No 'origin' remote configured; skipping push."
+    fi
 
     if [ "$current_branch" = "develop" ]; then
         echo "==> Updating develop with the release commit..."
         git checkout develop
         git merge "$base" --ff-only || git merge "$base" -m "Merge ${base} into develop after v${version}"
-        git push origin develop
+        if [ "$has_origin" = true ]; then
+            git push origin develop
+        fi
     fi
 
     echo ""
-    echo "🎉 Release v${version} published!"
-    echo "GitHub Actions is now compiling the Flatpak release bundle."
+    if [ "$has_origin" = true ]; then
+        echo "🎉 Release v${version} published!"
+        echo "GitHub Actions is now compiling the Flatpak release bundle."
+    else
+        echo "🎉 Release v${version} tagged locally! (No 'origin' remote configured; push when ready.)"
+    fi

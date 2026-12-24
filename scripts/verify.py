@@ -430,8 +430,18 @@ def main():
     # 5. GitHub Releases parity
     if args.section == "github" or (run_all and "github" in features):
         print("\n[GitHub Releases parity]")
+        has_origin = (
+            subprocess.run(
+                ["git", "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+            ).returncode
+            == 0
+        )
         if not mi["path"]:
             info("Skipping metainfo↔GitHub parity (no metainfo.xml in this repo)")
+        elif not has_origin:
+            info("No 'origin' remote configured; skipping GitHub Releases parity (local-only repo)")
         elif not shutil.which("gh"):
             warn("gh CLI not installed; skipping GitHub release check")
         else:

@@ -36,6 +36,7 @@ Read this when setting up, migrating, or releasing any app that uses `shared/`.
 ## Branching & Local Testing
 
 - Commit changes on `develop`; `just release merge` merges `develop` into `master` (or `main`).
+- Local-only repos (no `origin` remote) are supported: `just sync`, `just release merge`, and `just release create` skip remote fetch/pull/push when `origin` is absent, and `just verify github` reports an `ℹ️` note instead of warning.
 - Test Flatpak apps locally with `just flatpak build` (`flatpak-builder --user --install`) rather than standalone `.flatpak` bundles to avoid disabled-remote issues in GNOME Software.
 
 ## Verification (Definition of Done)
